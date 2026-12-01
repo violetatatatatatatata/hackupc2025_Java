@@ -4,6 +4,10 @@ import android.Manifest;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
+import android.bluetooth.le.BluetoothLeScanner;
+import android.bluetooth.le.ScanCallback;
+import android.bluetooth.le.ScanResult;
+import android.bluetooth.le.ScanSettings;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -11,6 +15,8 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -31,6 +37,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.HashSet;
 import java.util.UUID;
 
 public class MainActivity extends AppCompatActivity {
@@ -40,21 +47,46 @@ public class MainActivity extends AppCompatActivity {
             UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
     private BluetoothAdapter bluetoothAdapter;
+    private BluetoothLeScanner bleScanner;
     private BluetoothSocket connectingSocket;
     private ConnectedThread connectedThread;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable finishDiscovery = this::finishDiscovery;
     private ListView lvDevices;
     private Button btnScan;
     private Button btnSend;
     private EditText etMessage;
     private TextView tvStatus;
+    private TextView tvLocalBluetoothId;
     private ArrayAdapter<String> deviceAdapter;
     private final Map<String, BluetoothDevice> devices = new LinkedHashMap<>();
+    private final Set<String> pairedAddresses = new HashSet<>();
+    private final Set<String> nearbyAddresses = new HashSet<>();
     private boolean receiverRegistered;
     private boolean initialScanRequested;
     private boolean scanActive;
+    private boolean bleScanActive;
     private boolean pendingScan;
     private boolean pendingConnect;
     private boolean connecting;
+
+    private final ScanCallback bleScanCallback = new ScanCallback() {
+        @Override
+        public void onScanResult(int callbackType, ScanResult result) {
+            addDevice(result.getDevice());
+        }
+
+        @Override
+        public void onBatchScanResults(java.util.List<ScanResult> results) {
+            for (ScanResult result : results) addDevice(result.getDevice());
+        }
+
+        @Override
+        public void onScanFailed(int errorCode) {
+            bleScanActive = false;
+            if (!scanActive) setStatus("Bluetooth scan failed (" + errorCode + ")");
+        }
+    };
 
     private final BroadcastReceiver discoveryReceiver = new BroadcastReceiver() {
         @Override
@@ -65,7 +97,9 @@ public class MainActivity extends AppCompatActivity {
                 if (device != null) addDevice(device);
             } else if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(action)) {
                 scanActive = false;
-                setStatus(connectedThread == null ? "Scan complete" : "Connected");
+                if (!bleScanActive) {
+                    setStatus(connectedThread == null ? "Scan complete" : "Connected");
+                }
             }
         }
     };
@@ -80,11 +114,12 @@ public class MainActivity extends AppCompatActivity {
         btnSend = findViewById(R.id.btnSend);
         etMessage = findViewById(R.id.etMessage);
         tvStatus = findViewById(R.id.tvStatus);
+        tvLocalBluetoothId = findViewById(R.id.tvLocalBluetoothId);
 
         deviceAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1,
                 new ArrayList<>());
         lvDevices.setAdapter(deviceAdapter);
-        btnSend.setEnabled(false);
+        setConnectionControls(false);
 
         btnScan.setOnClickListener(v -> beginBluetoothAction(false));
         btnSend.setOnClickListener(v -> sendMessage());
@@ -102,7 +137,6 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        beginBluetoothAction(false);
     }
 
     @Override
@@ -113,7 +147,7 @@ public class MainActivity extends AppCompatActivity {
             filter.addAction(BluetoothDevice.ACTION_FOUND);
             filter.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
             if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(discoveryReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                registerReceiver(discoveryReceiver, filter, Context.RECEIVER_EXPORTED);
             } else {
                 registerReceiver(discoveryReceiver, filter);
             }
@@ -139,11 +173,14 @@ public class MainActivity extends AppCompatActivity {
         if (bluetoothAdapter != null && hasBluetoothPermissions()) {
             try {
                 if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
+                if (bleScanner != null && bleScanActive) bleScanner.stopScan(bleScanCallback);
             } catch (SecurityException ignored) {
             }
         }
-        boolean wasScanning = scanActive;
+        mainHandler.removeCallbacks(finishDiscovery);
+        boolean wasScanning = scanActive || bleScanActive;
         scanActive = false;
+        bleScanActive = false;
         if (wasScanning && connectedThread == null && !isFinishing()) {
             setStatus("Scan paused");
         }
@@ -181,6 +218,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void continueBluetoothAction() {
         if (!hasBluetoothPermissions()) return;
+        refreshLocalBluetoothId();
         try {
             if (!bluetoothAdapter.isEnabled()) {
                 if (Build.VERSION.SDK_INT >= 31 &&
@@ -244,27 +282,88 @@ public class MainActivity extends AppCompatActivity {
         try {
             if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
             devices.clear();
+            pairedAddresses.clear();
+            nearbyAddresses.clear();
             deviceAdapter.clear();
             Set<BluetoothDevice> paired = bluetoothAdapter.getBondedDevices();
-            for (BluetoothDevice device : paired) addDevice(device);
-            setStatus("Scanning for devices…");
+            for (BluetoothDevice device : paired) addDevice(device, true);
+            updateScanStatus();
+            setStatus("Scanning for nearby devices…");
             scanActive = bluetoothAdapter.startDiscovery();
-            if (!scanActive) setStatus("Could not start scan");
+
+            bleScanner = bluetoothAdapter.getBluetoothLeScanner();
+            if (bleScanner != null) {
+                ScanSettings settings = new ScanSettings.Builder()
+                        .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                        .build();
+                bleScanner.startScan(null, settings, bleScanCallback);
+                bleScanActive = true;
+            }
+
+            if (!scanActive && !bleScanActive) {
+                setStatus("Could not start Bluetooth scan");
+            } else {
+                mainHandler.removeCallbacks(finishDiscovery);
+                mainHandler.postDelayed(finishDiscovery, 15_000);
+            }
         } catch (SecurityException e) {
             setStatus("Bluetooth permission is required");
         }
     }
 
+    private void finishDiscovery() {
+        if (bluetoothAdapter != null && hasBluetoothPermissions()) {
+            try {
+                if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
+                if (bleScanner != null && bleScanActive) bleScanner.stopScan(bleScanCallback);
+            } catch (SecurityException ignored) {
+            }
+        }
+        scanActive = false;
+        bleScanActive = false;
+        setStatus(connectedThread == null ? "Scan complete" : "Connected");
+    }
+
     private void addDevice(BluetoothDevice device) {
+        addDevice(device, false);
+    }
+
+    private void addDevice(BluetoothDevice device, boolean paired) {
         try {
             String address = device.getAddress();
-            if (devices.containsKey(address)) return;
-            String name = device.getName();
-            devices.put(address, device);
-            deviceAdapter.add((name == null || name.trim().isEmpty()
-                    ? "Unknown device" : name) + "\n" + address);
+            if (paired) pairedAddresses.add(address);
+            else nearbyAddresses.add(address);
+            if (!devices.containsKey(address)) {
+                String name = device.getName();
+                devices.put(address, device);
+                deviceAdapter.add((name == null || name.trim().isEmpty()
+                        ? "Unknown device" : name) + "\n" + address);
+            }
+            updateScanStatus();
         } catch (SecurityException e) {
             setStatus("Bluetooth permission is required");
+        }
+    }
+
+    private void updateScanStatus() {
+        if (scanActive || bleScanActive) {
+            setStatus("Scanning • " + nearbyAddresses.size() + " nearby, "
+                    + pairedAddresses.size() + " paired");
+        }
+    }
+
+    private void refreshLocalBluetoothId() {
+        try {
+            String name = bluetoothAdapter.getName();
+            String address = bluetoothAdapter.getAddress();
+            if (address == null || "02:00:00:00:00:00".equals(address)) {
+                tvLocalBluetoothId.setText("Bluetooth ID: " + name
+                        + " • MAC hidden by Android");
+            } else {
+                tvLocalBluetoothId.setText("Bluetooth ID: " + name + " • " + address);
+            }
+        } catch (SecurityException e) {
+            tvLocalBluetoothId.setText("Bluetooth ID unavailable (permission required)");
         }
     }
 
@@ -273,10 +372,15 @@ public class MainActivity extends AppCompatActivity {
         connecting = true;
         setStatus("Connecting…");
         btnScan.setEnabled(false);
+        setConnectionControls(false);
         new Thread(() -> {
             BluetoothSocket socket = null;
             try {
                 if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
+                if (bleScanner != null && bleScanActive) {
+                    bleScanner.stopScan(bleScanCallback);
+                    bleScanActive = false;
+                }
                 socket = device.createRfcommSocketToServiceRecord(MY_UUID);
                 connectingSocket = socket;
                 socket.connect();
@@ -290,7 +394,7 @@ public class MainActivity extends AppCompatActivity {
                 runOnUiThread(() -> {
                     connecting = false;
                     btnScan.setEnabled(true);
-                    btnSend.setEnabled(true);
+                    setConnectionControls(true);
                     setStatus("Connected to " + safeDeviceName(device));
                 });
             } catch (IOException | SecurityException e) {
@@ -299,6 +403,7 @@ public class MainActivity extends AppCompatActivity {
                     connecting = false;
                     connectingSocket = null;
                     btnScan.setEnabled(true);
+                    setConnectionControls(false);
                     setStatus("Connection failed: " + e.getMessage());
                 });
             }
@@ -325,9 +430,14 @@ public class MainActivity extends AppCompatActivity {
     private void onConnectionLost() {
         runOnUiThread(() -> {
             connectedThread = null;
-            btnSend.setEnabled(false);
+            setConnectionControls(false);
             setStatus("Connection lost");
         });
+    }
+
+    private void setConnectionControls(boolean connected) {
+        btnSend.setEnabled(connected);
+        etMessage.setEnabled(connected);
     }
 
     private String safeDeviceName(BluetoothDevice device) {

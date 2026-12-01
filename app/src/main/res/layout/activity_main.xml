@@ -39,6 +39,15 @@
         android:textColor="?attr/colorOnSurfaceVariant"
         android:textSize="14sp" />
 
+    <TextView
+        android:id="@+id/tvLocalBluetoothId"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:text="Bluetooth ID: checking…"
+        android:textColor="?attr/colorOnSurfaceVariant"
+        android:textSize="12sp" />
+
     <ListView
         android:id="@+id/lvDevices"
         android:layout_width="match_parent"
