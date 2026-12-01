@@ -4,6 +4,7 @@ import android.Manifest;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
+import android.bluetooth.BluetoothServerSocket;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanResult;
@@ -21,6 +22,7 @@ import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -39,25 +41,33 @@ import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends AppCompatActivity {
     private static final int REQUEST_ENABLE_BT = 1;
+    private static final int REQUEST_DISCOVERABLE = 2;
     private static final int PERMISSION_REQUEST_CODE = 123;
+    private static final int HOST_PERMISSION_REQUEST_CODE = 124;
     private static final UUID MY_UUID =
             UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
     private BluetoothAdapter bluetoothAdapter;
     private BluetoothLeScanner bleScanner;
+    private volatile BluetoothServerSocket serverSocket;
     private BluetoothSocket connectingSocket;
     private ConnectedThread connectedThread;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable finishDiscovery = this::finishDiscovery;
     private ListView lvDevices;
     private Button btnScan;
+    private Button btnHost;
     private Button btnSend;
     private EditText etMessage;
     private TextView tvStatus;
     private TextView tvLocalBluetoothId;
+    private TextView tvConversation;
+    private ScrollView conversationScroll;
     private ArrayAdapter<String> deviceAdapter;
     private final Map<String, BluetoothDevice> devices = new LinkedHashMap<>();
     private final Set<String> pairedAddresses = new HashSet<>();
@@ -69,7 +79,8 @@ public class MainActivity extends AppCompatActivity {
     private boolean pendingScan;
     private boolean pendingConnect;
     private boolean connecting;
-
+    private boolean pendingHost;
+    private volatile boolean hostMode;
     private final ScanCallback bleScanCallback = new ScanCallback() {
         @Override
         public void onScanResult(int callbackType, ScanResult result) {
@@ -111,10 +122,13 @@ public class MainActivity extends AppCompatActivity {
 
         lvDevices = findViewById(R.id.lvDevices);
         btnScan = findViewById(R.id.btnScan);
+        btnHost = findViewById(R.id.btnHost);
         btnSend = findViewById(R.id.btnSend);
         etMessage = findViewById(R.id.etMessage);
         tvStatus = findViewById(R.id.tvStatus);
         tvLocalBluetoothId = findViewById(R.id.tvLocalBluetoothId);
+        tvConversation = findViewById(R.id.tvConversation);
+        conversationScroll = findViewById(R.id.conversationScroll);
 
         deviceAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1,
                 new ArrayList<>());
@@ -122,6 +136,7 @@ public class MainActivity extends AppCompatActivity {
         setConnectionControls(false);
 
         btnScan.setOnClickListener(v -> beginBluetoothAction(false));
+        btnHost.setOnClickListener(v -> beginHostMode());
         btnSend.setOnClickListener(v -> sendMessage());
         lvDevices.setOnItemClickListener((parent, view, position, id) -> {
             String address = new ArrayList<>(devices.keySet()).get(position);
@@ -170,6 +185,11 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void stopDiscoveryForLifecycle() {
+        closeServerSocket();
+        if (hostMode) {
+            hostMode = false;
+            pendingHost = false;
+        }
         if (bluetoothAdapter != null && hasBluetoothPermissions()) {
             try {
                 if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
@@ -206,6 +226,110 @@ public class MainActivity extends AppCompatActivity {
             return new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
         }
         return new String[0];
+    }
+
+    private boolean hasHostPermissions() {
+        if (!hasBluetoothPermissions()) return false;
+        return Build.VERSION.SDK_INT < 31 ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADVERTISE)
+                        == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void beginHostMode() {
+        pendingHost = true;
+        if (!hasBluetoothPermissions()) {
+            ActivityCompat.requestPermissions(this, requiredRuntimePermissions(),
+                    PERMISSION_REQUEST_CODE);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 31 &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADVERTISE)
+                        != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this,
+                    new String[]{Manifest.permission.BLUETOOTH_ADVERTISE},
+                    HOST_PERMISSION_REQUEST_CODE);
+            return;
+        }
+        continueHostMode();
+    }
+
+    private void continueHostMode() {
+        try {
+            if (!bluetoothAdapter.isEnabled()) {
+                pendingHost = true;
+                startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),
+                        REQUEST_ENABLE_BT);
+                return;
+            }
+            hostMode = true;
+            Intent discoverable = new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE);
+            discoverable.putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300);
+            startActivityForResult(discoverable, REQUEST_DISCOVERABLE);
+        } catch (SecurityException e) {
+            hostMode = false;
+            setStatus("Bluetooth permission is required");
+        }
+    }
+
+    private void startHostServer() {
+        if (serverSocket != null) return;
+        finishDiscovery();
+        hostMode = true;
+        setStatus("Visible • waiting for a client");
+        new Thread(() -> {
+            while (hostMode && !isFinishing() && !isDestroyed()) {
+                BluetoothServerSocket listener = null;
+                try {
+                    listener = bluetoothAdapter.listenUsingRfcommWithServiceRecord("MIRDA", MY_UUID);
+                    serverSocket = listener;
+                    BluetoothSocket socket = listener.accept();
+                    closeServerSocket();
+                    if (isFinishing() || isDestroyed()) {
+                        closeQuietly(socket);
+                        return;
+                    }
+                    ConnectedThread thread =
+                            new ConnectedThread(socket, socket.getRemoteDevice());
+                    connectedThread = thread;
+                    thread.start();
+                    runOnUiThread(() -> {
+                        hostMode = false;
+                        setConnectionControls(true);
+                        setStatus("Connected to " + safeDeviceName(socket.getRemoteDevice()));
+                        appendConversation("Connected to "
+                                + safeDeviceName(socket.getRemoteDevice()));
+                    });
+                    return;
+                } catch (IOException e) {
+                    closeServerSocket();
+                    if (!hostMode) return;
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                } catch (SecurityException e) {
+                    closeServerSocket();
+                    if (hostMode) runOnUiThread(() -> {
+                        hostMode = false;
+                        setStatus("Host failed: " + e.getMessage());
+                    });
+                    return;
+                }
+            }
+        }, "BluetoothServer").start();
+    }
+
+    private void closeServerSocket() {
+        BluetoothServerSocket current = serverSocket;
+        serverSocket = null;
+        if (current != null) {
+            try {
+                current.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     private boolean hasBluetoothPermissions() {
@@ -246,9 +370,16 @@ public class MainActivity extends AppCompatActivity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions,
                                            int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == HOST_PERMISSION_REQUEST_CODE) {
+            if (hasHostPermissions()) continueHostMode();
+            else setStatus("Bluetooth advertise permission denied");
+            return;
+        }
         if (requestCode != PERMISSION_REQUEST_CODE) return;
         if (hasBluetoothPermissions()) {
-            if (pendingConnect) {
+            if (pendingHost) {
+                beginHostMode();
+            } else if (pendingConnect) {
                 setStatus("Select the device again to connect");
             } else {
                 continueBluetoothAction();
@@ -264,9 +395,20 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_DISCOVERABLE) {
+            if (resultCode > 0) startHostServer();
+            else {
+                hostMode = false;
+                setStatus("Visibility was not enabled");
+            }
+            return;
+        }
         if (requestCode == REQUEST_ENABLE_BT) {
             if (resultCode == RESULT_OK) {
-                if (pendingConnect) {
+                if (pendingHost) {
+                    pendingHost = false;
+                    continueHostMode();
+                } else if (pendingConnect) {
                     setStatus("Select the device again to connect");
                     pendingConnect = false;
                 } else if (pendingScan) {
@@ -280,7 +422,12 @@ public class MainActivity extends AppCompatActivity {
 
     private void startDiscovery() {
         try {
+            mainHandler.removeCallbacks(finishDiscovery);
             if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
+            if (bleScanner != null && bleScanActive) {
+                bleScanner.stopScan(bleScanCallback);
+                bleScanActive = false;
+            }
             devices.clear();
             pairedAddresses.clear();
             nearbyAddresses.clear();
@@ -312,6 +459,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void finishDiscovery() {
+        closeServerSocket();
         if (bluetoothAdapter != null && hasBluetoothPermissions()) {
             try {
                 if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
@@ -396,6 +544,7 @@ public class MainActivity extends AppCompatActivity {
                     btnScan.setEnabled(true);
                     setConnectionControls(true);
                     setStatus("Connected to " + safeDeviceName(device));
+                    appendConversation("Connected to " + safeDeviceName(device));
                 });
             } catch (IOException | SecurityException e) {
                 closeQuietly(socket);
@@ -419,12 +568,19 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         thread.write(message);
+        appendConversation("Me: " + message);
         etMessage.setText("");
     }
 
     private void onMessageReceived(String message) {
-        runOnUiThread(() -> Toast.makeText(this, "Received: " + message,
-                Toast.LENGTH_LONG).show());
+        runOnUiThread(() -> appendConversation("Peer: " + message));
+    }
+
+    private void appendConversation(String message) {
+        String current = tvConversation.getText().toString();
+        if ("Messages will appear here after connecting.".equals(current)) current = "";
+        tvConversation.setText(current.isEmpty() ? message : current + "\\n" + message);
+        conversationScroll.post(() -> conversationScroll.fullScroll(ScrollView.FOCUS_DOWN));
     }
 
     private void onConnectionLost() {
@@ -432,6 +588,7 @@ public class MainActivity extends AppCompatActivity {
             connectedThread = null;
             setConnectionControls(false);
             setStatus("Connection lost");
+            appendConversation("Connection lost");
         });
     }
 
@@ -481,6 +638,7 @@ public class MainActivity extends AppCompatActivity {
     private final class ConnectedThread extends Thread {
         private final BluetoothSocket socket;
         private final BluetoothDevice device;
+        private final ExecutorService writer = Executors.newSingleThreadExecutor();
         private volatile boolean cancelled;
 
         ConnectedThread(BluetoothSocket socket, BluetoothDevice device) {
@@ -500,13 +658,14 @@ public class MainActivity extends AppCompatActivity {
             } catch (IOException e) {
                 if (!cancelled) onConnectionLost();
             } finally {
+                writer.shutdownNow();
                 closeQuietly(socket);
                 if (connectedThread == this) connectedThread = null;
             }
         }
 
         void write(String message) {
-            new Thread(() -> {
+            writer.execute(() -> {
                 try {
                     OutputStream output = socket.getOutputStream();
                     output.write((message + "\n").getBytes(StandardCharsets.UTF_8));
@@ -514,11 +673,12 @@ public class MainActivity extends AppCompatActivity {
                 } catch (IOException e) {
                     onConnectionLost();
                 }
-            }, "BluetoothWrite").start();
+            });
         }
 
         void cancel() {
             cancelled = true;
+            writer.shutdownNow();
             closeQuietly(socket);
         }
     }

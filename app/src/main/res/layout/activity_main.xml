@@ -61,6 +61,24 @@
         android:background="?attr/colorSurface"
         android:overScrollMode="ifContentScrolls" />
 
+    <ScrollView
+        android:id="@+id/conversationScroll"
+        android:layout_width="match_parent"
+        android:layout_height="112dp"
+        android:layout_marginTop="8dp"
+        android:background="?attr/colorSurface"
+        android:fillViewport="true">
+
+        <TextView
+            android:id="@+id/tvConversation"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:padding="12dp"
+            android:text="Messages will appear here after connecting."
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textSize="14sp" />
+    </ScrollView>
+
     <EditText
         android:id="@+id/etMessage"
         android:layout_width="match_parent"
@@ -79,6 +97,14 @@
         android:layout_height="52dp"
         android:layout_marginTop="8dp"
         android:text="Send"
+        android:textAllCaps="false" />
+
+    <Button
+        android:id="@+id/btnHost"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:layout_marginTop="8dp"
+        android:text="Host this device"
         android:textAllCaps="false" />
 
     <Button
