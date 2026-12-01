@@ -9,85 +9,217 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.util.Log;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
+
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+
+import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 public class MainActivity extends AppCompatActivity {
     private static final int REQUEST_ENABLE_BT = 1;
+    private static final int PERMISSION_REQUEST_CODE = 123;
+    private static final UUID MY_UUID =
+            UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
+
     private BluetoothAdapter bluetoothAdapter;
-    private static final UUID MY_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
+    private BluetoothSocket connectingSocket;
     private ConnectedThread connectedThread;
     private ListView lvDevices;
-    private Button btnScan, btnSend;
+    private Button btnScan;
+    private Button btnSend;
     private EditText etMessage;
     private TextView tvStatus;
-    private BroadcastReceiver discoveryReceiver; // Added
-    private ArrayAdapter<String> deviceAdapter;  // Added
-    private List<String> deviceList = new ArrayList<>(); // Added
-    private boolean isDiscovering = false;  // Tracks if we're currently scanning
+    private ArrayAdapter<String> deviceAdapter;
+    private final Map<String, BluetoothDevice> devices = new LinkedHashMap<>();
+    private boolean receiverRegistered;
+    private boolean initialScanRequested;
+    private boolean scanActive;
+    private boolean pendingScan;
+    private boolean pendingConnect;
+    private boolean connecting;
 
-    private static final int PERMISSION_REQUEST_CODE = 123;
+    private final BroadcastReceiver discoveryReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
+            if (BluetoothDevice.ACTION_FOUND.equals(action)) {
+                BluetoothDevice device = getBluetoothDevice(intent);
+                if (device != null) addDevice(device);
+            } else if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(action)) {
+                scanActive = false;
+                setStatus(connectedThread == null ? "Scan complete" : "Connected");
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
-        // Initialize UI
         lvDevices = findViewById(R.id.lvDevices);
         btnScan = findViewById(R.id.btnScan);
         btnSend = findViewById(R.id.btnSend);
         etMessage = findViewById(R.id.etMessage);
         tvStatus = findViewById(R.id.tvStatus);
 
-        btnScan.setOnClickListener(v -> checkBluetoothAndStartDiscovery());
-        btnSend.setOnClickListener(v -> sendMessage());
+        deviceAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1,
+                new ArrayList<>());
+        lvDevices.setAdapter(deviceAdapter);
+        btnSend.setEnabled(false);
 
-        // Bluetooth setup
+        btnScan.setOnClickListener(v -> beginBluetoothAction(false));
+        btnSend.setOnClickListener(v -> sendMessage());
+        lvDevices.setOnItemClickListener((parent, view, position, id) -> {
+            String address = new ArrayList<>(devices.keySet()).get(position);
+            BluetoothDevice device = devices.get(address);
+            if (device != null) beginBluetoothAction(true);
+            if (device != null && hasBluetoothPermissions()) connectToDevice(device);
+        });
+
         bluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
         if (bluetoothAdapter == null) {
-            Toast.makeText(this, "Bluetooth not supported", Toast.LENGTH_SHORT).show();
-            finish();
+            setStatus("Bluetooth is not supported on this device");
+            btnScan.setEnabled(false);
             return;
         }
 
-        // Register receiver
-        registerDiscoveryReceiver();
+        beginBluetoothAction(false);
+    }
 
-        // Check if Bluetooth is enabled
-        if (!bluetoothAdapter.isEnabled()) {
-            Intent enableBtIntent = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                // TODO: Consider calling
-                //    ActivityCompat#requestPermissions
-                // here to request the missing permissions, and then overriding
-                //   public void onRequestPermissionsResult(int requestCode, String[] permissions,
-                //                                          int[] grantResults)
-                // to handle the case where the user grants the permission. See the documentation
-                // for ActivityCompat#requestPermissions for more details.
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (!receiverRegistered) {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(BluetoothDevice.ACTION_FOUND);
+            filter.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(discoveryReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(discoveryReceiver, filter);
+            }
+            receiverRegistered = true;
+        }
+        if (!initialScanRequested && bluetoothAdapter != null) {
+            initialScanRequested = true;
+            beginBluetoothAction(false);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        stopDiscoveryForLifecycle();
+        if (receiverRegistered) {
+            unregisterReceiver(discoveryReceiver);
+            receiverRegistered = false;
+        }
+        super.onStop();
+    }
+
+    private void stopDiscoveryForLifecycle() {
+        if (bluetoothAdapter != null && hasBluetoothPermissions()) {
+            try {
+                if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
+            } catch (SecurityException ignored) {
+            }
+        }
+        boolean wasScanning = scanActive;
+        scanActive = false;
+        if (wasScanning && connectedThread == null && !isFinishing()) {
+            setStatus("Scan paused");
+        }
+    }
+
+    private void beginBluetoothAction(boolean connect) {
+        pendingConnect = connect;
+        pendingScan = !connect;
+        if (!hasBluetoothPermissions()) {
+            ActivityCompat.requestPermissions(this, requiredRuntimePermissions(),
+                    PERMISSION_REQUEST_CODE);
+            return;
+        }
+        continueBluetoothAction();
+    }
+
+    private String[] requiredRuntimePermissions() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            return new String[]{Manifest.permission.BLUETOOTH_SCAN,
+                    Manifest.permission.BLUETOOTH_CONNECT};
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            return new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
+        }
+        return new String[0];
+    }
+
+    private boolean hasBluetoothPermissions() {
+        for (String permission : requiredRuntimePermissions()) {
+            if (ContextCompat.checkSelfPermission(this, permission)
+                    != PackageManager.PERMISSION_GRANTED) return false;
+        }
+        return true;
+    }
+
+    private void continueBluetoothAction() {
+        if (!hasBluetoothPermissions()) return;
+        try {
+            if (!bluetoothAdapter.isEnabled()) {
+                if (Build.VERSION.SDK_INT >= 31 &&
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                                != PackageManager.PERMISSION_GRANTED) {
+                    beginBluetoothAction(pendingConnect);
+                    return;
+                }
+                startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),
+                        REQUEST_ENABLE_BT);
                 return;
             }
-            startActivityForResult(enableBtIntent, REQUEST_ENABLE_BT);
+            if (pendingConnect) {
+                pendingConnect = false;
+                return;
+            }
+            pendingScan = false;
+            startDiscovery();
+        } catch (SecurityException e) {
+            setStatus("Bluetooth permission is required");
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != PERMISSION_REQUEST_CODE) return;
+        if (hasBluetoothPermissions()) {
+            if (pendingConnect) {
+                setStatus("Select the device again to connect");
+            } else {
+                continueBluetoothAction();
+            }
         } else {
-            checkPermissionsAndStartDiscovery();
+            pendingConnect = false;
+            pendingScan = false;
+            setStatus("Bluetooth permission denied");
+            Toast.makeText(this, "Bluetooth permissions are required", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -96,296 +228,188 @@ public class MainActivity extends AppCompatActivity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_ENABLE_BT) {
             if (resultCode == RESULT_OK) {
-                checkPermissionsAndStartDiscovery();
+                if (pendingConnect) {
+                    setStatus("Select the device again to connect");
+                    pendingConnect = false;
+                } else if (pendingScan) {
+                    continueBluetoothAction();
+                }
             } else {
-                Toast.makeText(this, "Bluetooth must be enabled", Toast.LENGTH_SHORT).show();
+                setStatus("Bluetooth is turned off");
             }
         }
     }
 
-    private void checkBluetoothAndStartDiscovery() {
-        if (!bluetoothAdapter.isEnabled()) {
-            Intent enableBtIntent = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                // TODO: Consider calling
-                //    ActivityCompat#requestPermissions
-                // here to request the missing permissions, and then overriding
-                //   public void onRequestPermissionsResult(int requestCode, String[] permissions,
-                //                                          int[] grantResults)
-                // to handle the case where the user grants the permission. See the documentation
-                // for ActivityCompat#requestPermissions for more details.
-                return;
-            }
-            startActivityForResult(enableBtIntent, REQUEST_ENABLE_BT);
-        } else {
-            checkPermissionsAndStartDiscovery();
-        }
-    }
-
-    private void checkPermissionsAndStartDiscovery() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN)
-                != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(
-                    this,
-                    new String[]{
-                            Manifest.permission.BLUETOOTH_SCAN,
-                            Manifest.permission.BLUETOOTH_CONNECT,
-                            Manifest.permission.ACCESS_FINE_LOCATION
-                    },
-                    PERMISSION_REQUEST_CODE
-            );
-        } else {
-            startBluetoothDiscovery();
-        }
-    }
-
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == PERMISSION_REQUEST_CODE) {
-            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startBluetoothDiscovery();
-            } else {
-                Toast.makeText(this, "Permissions denied", Toast.LENGTH_SHORT).show();
-            }
-        }
-    }
-
-    private void startBluetoothDiscovery() {
+    private void startDiscovery() {
         try {
-            // Cancel any existing discovery
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
-                // TODO: Consider calling
-                //    ActivityCompat#requestPermissions
-                // here to request the missing permissions, and then overriding
-                //   public void onRequestPermissionsResult(int requestCode, String[] permissions,
-                //                                          int[] grantResults)
-                // to handle the case where the user grants the permission. See the documentation
-                // for ActivityCompat#requestPermissions for more details.
-                return;
-            }
-            if (bluetoothAdapter.isDiscovering()) {
-                bluetoothAdapter.cancelDiscovery();
-            }
-
-            // Clear old results
-            deviceList.clear();
-            updateDeviceList(); // Show paired devices
-
-            // Start discovery
-            isDiscovering = true;
-            tvStatus.setText("Status: Scanning...");
-            Toast.makeText(this, "Starting discovery...", Toast.LENGTH_SHORT).show();
-
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
-                // TODO: Consider calling
-                //    ActivityCompat#requestPermissions
-                // here to request the missing permissions, and then overriding
-                //   public void onRequestPermissionsResult(int requestCode, String[] permissions,
-                //                                          int[] grantResults)
-                // to handle the case where the user grants the permission. See the documentation
-                // for ActivityCompat#requestPermissions for more details.
-                return;
-            }
-            if (!bluetoothAdapter.startDiscovery()) {
-                tvStatus.setText("Status: Scan failed");
-                Toast.makeText(this, "Discovery couldn't start", Toast.LENGTH_SHORT).show();
-            }
-        } catch (Exception e) {
-            tvStatus.setText("Status: Error");
-            Toast.makeText(this, "Error: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-            e.printStackTrace();
+            if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
+            devices.clear();
+            deviceAdapter.clear();
+            Set<BluetoothDevice> paired = bluetoothAdapter.getBondedDevices();
+            for (BluetoothDevice device : paired) addDevice(device);
+            setStatus("Scanning for devices…");
+            scanActive = bluetoothAdapter.startDiscovery();
+            if (!scanActive) setStatus("Could not start scan");
+        } catch (SecurityException e) {
+            setStatus("Bluetooth permission is required");
         }
     }
-    // NEW: Populate ListView with paired devices
-    private void updateDeviceList() {
-        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
-                != PackageManager.PERMISSION_GRANTED) {
+
+    private void addDevice(BluetoothDevice device) {
+        try {
+            String address = device.getAddress();
+            if (devices.containsKey(address)) return;
+            String name = device.getName();
+            devices.put(address, device);
+            deviceAdapter.add((name == null || name.trim().isEmpty()
+                    ? "Unknown device" : name) + "\n" + address);
+        } catch (SecurityException e) {
+            setStatus("Bluetooth permission is required");
+        }
+    }
+
+    private void connectToDevice(BluetoothDevice device) {
+        if (connecting || connectedThread != null) return;
+        connecting = true;
+        setStatus("Connecting…");
+        btnScan.setEnabled(false);
+        new Thread(() -> {
+            BluetoothSocket socket = null;
+            try {
+                if (bluetoothAdapter.isDiscovering()) bluetoothAdapter.cancelDiscovery();
+                socket = device.createRfcommSocketToServiceRecord(MY_UUID);
+                connectingSocket = socket;
+                socket.connect();
+                if (isFinishing() || isDestroyed()) {
+                    socket.close();
+                    return;
+                }
+                ConnectedThread thread = new ConnectedThread(socket, device);
+                connectedThread = thread;
+                thread.start();
+                runOnUiThread(() -> {
+                    connecting = false;
+                    btnScan.setEnabled(true);
+                    btnSend.setEnabled(true);
+                    setStatus("Connected to " + safeDeviceName(device));
+                });
+            } catch (IOException | SecurityException e) {
+                closeQuietly(socket);
+                runOnUiThread(() -> {
+                    connecting = false;
+                    connectingSocket = null;
+                    btnScan.setEnabled(true);
+                    setStatus("Connection failed: " + e.getMessage());
+                });
+            }
+        }, "BluetoothConnect").start();
+    }
+
+    private void sendMessage() {
+        String message = etMessage.getText().toString().trim();
+        ConnectedThread thread = connectedThread;
+        if (message.isEmpty()) return;
+        if (thread == null) {
+            Toast.makeText(this, "Connect to a device first", Toast.LENGTH_SHORT).show();
             return;
         }
-
-
-        // Initialize adapter if null
-        if (deviceAdapter == null) {
-            deviceAdapter = new ArrayAdapter<>(
-                    this,
-                    android.R.layout.simple_list_item_1,
-                    deviceList
-            );
-            lvDevices.setAdapter(deviceAdapter);
-        }
-
-        // Clear and repopulate
-        deviceList.clear();
-        Set<BluetoothDevice> pairedDevices = bluetoothAdapter.getBondedDevices();
-        for (BluetoothDevice device : pairedDevices) {
-            deviceList.add(device.getName() + "\n" + device.getAddress());
-        }
-        deviceAdapter.notifyDataSetChanged();
+        thread.write(message);
+        etMessage.setText("");
     }
 
-    private void registerDiscoveryReceiver() {
-        discoveryReceiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
-                String action = intent.getAction();
+    private void onMessageReceived(String message) {
+        runOnUiThread(() -> Toast.makeText(this, "Received: " + message,
+                Toast.LENGTH_LONG).show());
+    }
 
-                if (BluetoothDevice.ACTION_FOUND.equals(action)) {
-                    BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
-                    if (device == null) return;
+    private void onConnectionLost() {
+        runOnUiThread(() -> {
+            connectedThread = null;
+            btnSend.setEnabled(false);
+            setStatus("Connection lost");
+        });
+    }
 
-                    // Use MainActivity.this instead of just 'this'
-                    if (ActivityCompat.checkSelfPermission(MainActivity.this,
-                            Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                        // If permission missing, request it
-                        ActivityCompat.requestPermissions(MainActivity.this,
-                                new String[]{Manifest.permission.BLUETOOTH_CONNECT},
-                                PERMISSION_REQUEST_CODE);
-                        return;
-                    }
+    private String safeDeviceName(BluetoothDevice device) {
+        try {
+            String name = device.getName();
+            return name == null ? device.getAddress() : name;
+        } catch (SecurityException e) {
+            return "device";
+        }
+    }
 
-                    String deviceName = (device.getName() != null ? device.getName() : "Unknown Device");
-                    String deviceEntry = deviceName + "\n" + device.getAddress();
+    private void setStatus(String status) {
+        tvStatus.setText(status);
+    }
 
-                    if (!deviceList.contains(deviceEntry)) {
-                        deviceList.add(deviceEntry);
-                        deviceAdapter.notifyDataSetChanged();
-                        Log.d("BLUETOOTH", "Found device: " + deviceName);
-                    }
-                }
-                else if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(action)) {
-                    isDiscovering = false;
-                    tvStatus.setText("Status: Scan completed");
-                    Toast.makeText(MainActivity.this, "Scan completed", Toast.LENGTH_SHORT).show();
-                }
+    private BluetoothDevice getBluetoothDevice(Intent intent) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+        }
+        //noinspection deprecation
+        return intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+    }
+
+    private static void closeQuietly(BluetoothSocket socket) {
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
             }
-        };
-
-        IntentFilter filter = new IntentFilter();
-        filter.addAction(BluetoothDevice.ACTION_FOUND);
-        filter.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
-        registerReceiver(discoveryReceiver, filter);
+        }
     }
 
     @Override
     protected void onDestroy() {
+        stopDiscoveryForLifecycle();
+        closeQuietly(connectingSocket);
+        if (connectedThread != null) connectedThread.cancel();
         super.onDestroy();
-        if (discoveryReceiver != null) {
-            unregisterReceiver(discoveryReceiver);
-        }
-    }
-    private void sendMessage() {
-        String message = etMessage.getText().toString();
-        if (connectedThread != null && !message.isEmpty()) {
-            connectedThread.write(message);
-            etMessage.setText("");
-        }
     }
 
-    // Thread for managing Bluetooth connections
-    private class ConnectedThread extends Thread {
+    private final class ConnectedThread extends Thread {
         private final BluetoothSocket socket;
-        private final InputStream inputStream;
-        private final OutputStream outputStream;
-
-        public ConnectedThread(BluetoothSocket socket) {
-            this.socket = socket;
-            InputStream tmpIn = null;
-            OutputStream tmpOut = null;
-            try {
-                tmpIn = socket.getInputStream();
-                tmpOut = socket.getOutputStream();
-            } catch (IOException e) { e.printStackTrace(); }
-            inputStream = tmpIn;
-            outputStream = tmpOut;
-        }
-
-        public void run() {
-            // Check permissions
-            if (ActivityCompat.checkSelfPermission(MainActivity.this,
-                    Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
-                return;
-            }
-
-            // Cancel discovery if active
-            if (isDiscovering) {
-                bluetoothAdapter.cancelDiscovery();
-                isDiscovering = false;
-            }
-
-            try {
-                // Connect
-                socket.connect();
-                connectedThread = new ConnectedThread(socket);
-                connectedThread.start();
-
-                runOnUiThread(() -> {
-                    Class<Object> device = null;
-                    tvStatus.setText("Connected to: " + device.getName());
-                    Toast.makeText(MainActivity.this, "Connected!", Toast.LENGTH_SHORT).show();
-                });
-            } catch (IOException e) {
-                runOnUiThread(() -> {
-                    tvStatus.setText("Connection failed");
-                    Toast.makeText(MainActivity.this, "Error: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-                });
-            }
-        }
-        public void write(String message) {
-            try {
-                outputStream.write(message.getBytes());
-            } catch (IOException e) { e.printStackTrace(); }
-        }
-    }
-
-    // Thread for initiating Bluetooth connections
-    private class ConnectThread extends Thread {
         private final BluetoothDevice device;
-        private BluetoothSocket socket;
+        private volatile boolean cancelled;
 
-        public ConnectThread(BluetoothDevice device) {
+        ConnectedThread(BluetoothSocket socket, BluetoothDevice device) {
+            super("BluetoothConnected");
+            this.socket = socket;
             this.device = device;
-            try {
-                if (ActivityCompat.checkSelfPermission(MainActivity.this, Manifest.permission.BLUETOOTH_CONNECT)
-                        != PackageManager.PERMISSION_GRANTED) {
-                    return;
-                }
-                socket = device.createRfcommSocketToServiceRecord(MY_UUID);
-            } catch (IOException e) { e.printStackTrace(); }
         }
 
+        @Override
         public void run() {
-            // Cancel discovery
-            if (ActivityCompat.checkSelfPermission(MainActivity.this,
-                    Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED) {
-                bluetoothAdapter.cancelDiscovery();
-            }
-
-            try {
-                // Connect to device
-                socket.connect();
-
-                // Start communication thread
-                runOnUiThread(() -> {
-                    tvStatus.setText("Connected to: " + device.getName());
-                    Toast.makeText(MainActivity.this, "Connected!", Toast.LENGTH_SHORT).show();
-                });
-
-                connectedThread = new ConnectedThread(socket);
-                connectedThread.start();
-
-            } catch (IOException e) {
-                runOnUiThread(() -> {
-                    tvStatus.setText("Connection failed");
-                    Toast.makeText(MainActivity.this, "Failed to connect: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-                });
-
-                try {
-                    socket.close();
-                } catch (IOException ex) {
-                    ex.printStackTrace();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    socket.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while (!cancelled && (line = reader.readLine()) != null) {
+                    onMessageReceived(line);
                 }
+            } catch (IOException e) {
+                if (!cancelled) onConnectionLost();
+            } finally {
+                closeQuietly(socket);
+                if (connectedThread == this) connectedThread = null;
             }
+        }
+
+        void write(String message) {
+            new Thread(() -> {
+                try {
+                    OutputStream output = socket.getOutputStream();
+                    output.write((message + "\n").getBytes(StandardCharsets.UTF_8));
+                    output.flush();
+                } catch (IOException e) {
+                    onConnectionLost();
+                }
+            }, "BluetoothWrite").start();
+        }
+
+        void cancel() {
+            cancelled = true;
+            closeQuietly(socket);
         }
     }
 }

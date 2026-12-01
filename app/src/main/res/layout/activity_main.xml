@@ -1,59 +1,83 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout
-    xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:padding="16dp"
+    android:paddingStart="20dp"
+    android:paddingEnd="20dp"
+    android:paddingTop="24dp"
+    android:paddingBottom="16dp"
+    android:background="?attr/colorSurface"
     tools:context=".MainActivity">
 
-    <!-- Status Bar -->
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="NEARBY"
+        android:textColor="?attr/colorPrimary"
+        android:textSize="12sp"
+        android:textStyle="bold"
+        android:letterSpacing="0.14" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="Devices"
+        android:textColor="?attr/colorOnSurface"
+        android:textSize="28sp"
+        android:textStyle="bold" />
+
     <TextView
         android:id="@+id/tvStatus"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:layout_marginBottom="16dp"
         android:text="Status: Disconnected"
-        android:textSize="18sp"
-        android:textColor="#2196F3"
-        android:gravity="center"
-        android:layout_marginBottom="16dp"/>
+        android:textColor="?attr/colorOnSurfaceVariant"
+        android:textSize="14sp" />
 
-    <!-- List of Discovered Devices -->
     <ListView
         android:id="@+id/lvDevices"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:background="#f0f0f0"
-        android:textColor="#000000"/>
+        android:clipToPadding="false"
+        android:divider="?attr/colorOutlineVariant"
+        android:dividerHeight="1dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp"
+        android:background="?attr/colorSurface"
+        android:overScrollMode="ifContentScrolls" />
 
-    <!-- Message Input -->
     <EditText
         android:id="@+id/etMessage"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:hint="Type a message..."
-        android:layout_marginTop="16dp"/>
+        android:layout_height="56dp"
+        android:layout_marginTop="16dp"
+        android:hint="Message"
+        android:inputType="textCapSentences|textMultiLine"
+        android:maxLines="3"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:backgroundTint="?attr/colorOutline" />
 
-    <!-- Send Button -->
     <Button
         android:id="@+id/btnSend"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="52dp"
+        android:layout_marginTop="8dp"
         android:text="Send"
-        android:backgroundTint="#4CAF50"
-        android:textColor="#FFFFFF"
-        android:layout_marginTop="8dp"/>
+        android:textAllCaps="false" />
 
-    <!-- Scan Button -->
     <Button
         android:id="@+id/btnScan"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="Scan for Devices"
-        android:backgroundTint="#FF9800"
-        android:textColor="#FFFFFF"
-        android:layout_marginTop="8dp"/>
-
+        android:layout_height="52dp"
+        android:layout_marginTop="8dp"
+        android:text="Scan for devices"
+        android:textAllCaps="false"
+        style="?attr/materialButtonOutlinedStyle" />
 </LinearLayout>
