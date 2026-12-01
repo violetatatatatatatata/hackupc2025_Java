@@ -1,68 +1,103 @@
-# Blackout Emergency Communication App
+# MIRDA — comunicación Bluetooth
 
-An Android prototype developed during HackUPC 2025. The project explores Bluetooth device discovery as a way to support communication during a blackout.
+Aplicación Android desarrollada en HackUPC 2025 para descubrir dispositivos cercanos y enviar mensajes de texto entre dos teléfonos usando Bluetooth Classic (RFCOMM). Es un prototipo de comunicación directa de corto alcance.
 
-## Current status
+## Estado y alcance
 
-The app currently contains an introductory alert screen and a basic Bluetooth device discovery screen. Bluetooth messaging is not yet a complete working feature: the app does not connect when a device is selected, and the send button has no active connection to send through. Treat this as a prototype rather than an emergency communication service.
+La app incluye descubrimiento de dispositivos, modo anfitrión, conexión cliente-anfitrión y mensajería bidireccional mientras la conexión está abierta. Ambos teléfonos deben tener la app instalada y estar dentro del alcance Bluetooth.
 
-## Requirements
+La conexión es **directa y de un salto**: un teléfono actúa como anfitrión y el otro se conecta como cliente. No hay reenvío de mensajes entre teléfonos, encaminamiento, descubrimiento distribuido ni recuperación de la red. Por tanto, **no implementa una meshnet ni una red mesh**. “P2P” describe aquí la comunicación directa entre dos teléfonos; no implica una malla.
 
-- Android Studio with Android SDK Platform 35 and Build-Tools 35.0.0
-- JDK 17 (recommended for the Android Gradle Plugin version used here)
-- A physical Android device for Bluetooth discovery and communication experiments. An emulator can be used to inspect the screens, but it does not provide a useful test of nearby Bluetooth devices.
+El alcance depende de los teléfonos, la versión de Bluetooth, obstáculos e interferencias. No existe una distancia garantizada. La lista puede mostrar dispositivos BLE o dispositivos emparejados que no acepten la conexión RFCOMM de esta app; para conectarse se necesita un teléfono compatible con la app y su servicio Bluetooth.
 
-The app targets Android 15 (API 35) and supports Android 7.0 (API 24) and later.
+## Requisitos
 
-## Open and run in Android Studio
+- Linux x86_64 (los pasos también sirven para otros sistemas con ajustes de rutas).
+- JDK 21 de 64 bits. En Android Studio, configura **Settings → Build, Execution, Deployment → Build Tools → Gradle → Gradle JDK** para usar JDK 21.
+- Android SDK Platform 35 y Android SDK Build-Tools 35.0.0.
+- Android Studio para sincronizar, instalar SDK y ejecutar en un dispositivo.
+- Dos teléfonos Android con Bluetooth para probar la conexión real. Un emulador sirve para abrir la app, pero no para validar el enlace Bluetooth entre teléfonos.
 
-1. Clone the repository and open its directory in Android Studio:
+El proyecto configura Android Gradle Plugin 9.5.3 con Gradle 9.6.0 mediante el wrapper. La app tiene `minSdk 24` (Android 7.0), `targetSdk 35` y usa compatibilidad de código Java 11. Gradle se ejecuta con JDK 21.
+
+## Dependencias de la aplicación
+
+Las dependencias están declaradas en `gradle/libs.versions.toml` y `app/build.gradle.kts`:
+
+| Dependencia | Versión | Uso |
+| --- | --- | --- |
+| AndroidX AppCompat | 1.6.1 | Compatibilidad de Activities y temas |
+| Material Components | 1.10.0 | Componentes y estilo de interfaz |
+| AndroidX Activity | 1.10.1 | Infraestructura de Activities |
+| ConstraintLayout | 2.1.4 | Diseño de pantallas |
+| JUnit | 4.13.2 | Pruebas JVM |
+| AndroidX Test JUnit | 1.2.1 | Pruebas instrumentadas |
+| Espresso Core | 3.6.1 | Pruebas de interfaz |
+
+El wrapper descarga Gradle y Gradle resuelve los plugins y bibliotecas en la primera sincronización/compilación. No hace falta instalar estas bibliotecas manualmente.
+
+## Abrir y ejecutar en Android Studio
+
+1. Clona el repositorio y ábrelo en Android Studio:
 
    ```bash
    git clone https://github.com/violetatatatatatatata/hackupc2025_Java.git
    cd hackupc2025_Java
    ```
 
-2. Let Android Studio sync the Gradle project and install any requested Android SDK components.
-3. Select the `app` run configuration and an emulator or connected Android device, then click **Run**.
-4. The app opens on the blackout alert. Tap **UNDERSTOOD** to open the Bluetooth screen.
-5. On a physical device, grant the requested Bluetooth permissions and tap **Scan for Devices**. The app lists paired and discovered devices.
+2. En **Settings → Build Tools → Gradle**, selecciona JDK 21 como **Gradle JDK**.
+3. Acepta la sincronización de Gradle e instala Android SDK Platform 35 y Build-Tools 35.0.0 si Android Studio los solicita.
+4. Conecta un teléfono Android con la depuración USB activada, o inicia un emulador. Selecciona la configuración `app` y pulsa **Run**.
+5. Para comunicación Bluetooth, instala y abre la app en ambos teléfonos, concede los permisos Bluetooth y activa Bluetooth.
 
-## Build and run from the command line
+### Conectar dos teléfonos
 
-On macOS or Linux, run the wrapper with `bash` (the checked-in script may not have its executable bit set):
+1. En el teléfono que recibirá la conexión, pulsa **Host this device** y acepta que el dispositivo sea visible. La app espera una conexión entrante.
+2. En el otro teléfono, pulsa **Scan for Devices**. La búsqueda combina descubrimiento Bluetooth Classic, escaneo BLE y dispositivos emparejados.
+3. Selecciona el teléfono anfitrión cuando aparezca en la lista. Si Android solicita emparejamiento o permisos, acéptalos en ambos teléfonos.
+4. Cuando la app indique que están conectados, escribe un mensaje y pulsa enviar. Los mensajes se transmiten por el socket RFCOMM usando UTF-8 y delimitación por salto de línea.
+
+La visibilidad del anfitrión es temporal y la búsqueda también finaliza tras un periodo limitado. Si no aparece, comprueba que el anfitrión siga esperando, repite el escaneo y confirma que ambos teléfonos estén cerca. Android puede ocultar la dirección MAC local; no es necesaria para seleccionar el anfitrión desde la lista.
+
+## Compilar e instalar desde Linux
+
+Desde la raíz del proyecto:
 
 ```bash
-bash gradlew testDebugUnitTest
 bash gradlew assembleDebug
 ```
 
-The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. To install it on a connected device with Android platform-tools installed:
+El APK de depuración se genera en:
+
+```
+app/build/outputs/apk/debug/app-debug.apk
+```
+
+Para instalarlo en un teléfono conectado con Android Platform-Tools disponible:
 
 ```bash
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-On Windows, use `gradlew.bat` instead of `bash gradlew`.
+También se puede compilar indicando JDK 21 explícitamente (ajusta la ruta si tu distribución usa otra):
 
-## Project layout
+```bash
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
+PATH=/usr/lib/jvm/java-21-openjdk-amd64/bin:$PATH \
+bash gradlew assembleDebug
+```
 
-- `app/src/main/java/com/example/mirda2/` — Android activities and Bluetooth code
-- `app/src/main/res/layout/` — screen layouts
-- `app/src/test/` — local JVM unit tests
-- `app/src/androidTest/` — Android instrumentation tests
+## Estructura principal
 
-## Feedback and recommended next steps
+- `app/src/main/java/com/example/mirda2/`: Activities y lógica Bluetooth.
+- `app/src/main/res/layout/`: layouts de la interfaz.
+- `app/src/main/res/logo.png`: imagen fuente del icono de la app; Gradle la copia a los recursos generados durante la compilación.
 
-- **Complete the Bluetooth flow first.** Add a device selection action, initiate and retain one RFCOMM connection, and implement a read loop as well as message sending. The current connection thread has an incorrect recursive startup path, so messaging should not be considered functional.
-- **Fix permission handling.** Request the permissions needed for the current Android version, handle partial denial, and check `BLUETOOTH_CONNECT` before requesting Bluetooth to be enabled. The manifest currently repeats Bluetooth declarations and should be simplified with the correct legacy permissions and `neverForLocation` flag if appropriate.
-- **Make discovery lifecycle-safe.** Stop scans and unregister the receiver reliably when the screen pauses or closes; handle scan failures and permission revocation in the UI.
-- **Add meaningful tests.** The current local test is only a placeholder arithmetic test. Add tests for message framing and connection state, plus device-level checks for permissions, discovery, connection loss, and reconnect behavior.
-- **Clarify the product scope.** The current UI and implementation cover a small Bluetooth prototype. Notifications, outage status updates, battery optimization, and resilient emergency communication are not implemented yet; document them as planned work only after defining how they will operate offline.
+## Limitaciones conocidas
 
-## Technology
-
-- Java 11 source and target compatibility
-- Android Gradle Plugin 8.9.2
-- Gradle 8.11.1
-- Android SDK, compile SDK 35
+- Solo permite una conexión directa entre anfitrión y cliente; no retransmite datos a otros teléfonos.
+- El alcance real cambia según el hardware y el entorno.
+- BLE sirve para descubrir anuncios; la mensajería implementada utiliza Bluetooth Classic RFCOMM. Encontrar un dispositivo BLE no garantiza que acepte esta conexión.
+- Android restringe qué información de Bluetooth puede consultar una app. La MAC local puede aparecer oculta y el permiso `neverForLocation` puede hacer que Android filtre ciertos resultados BLE.
+- La conexión depende de que ambos dispositivos tengan Bluetooth habilitado, concedan los permisos requeridos y mantengan la app en el estado necesario para alojar o conectarse.
+- No está diseñada ni garantizada como servicio de emergencia.

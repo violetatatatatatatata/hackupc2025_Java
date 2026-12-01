@@ -31,6 +31,26 @@ android {
     }
 }
 
+val generatedLauncherResources = layout.buildDirectory.dir("generated/res/launcherIcon")
+val copyLauncherIcon by tasks.registering {
+    val sourceIcon = layout.projectDirectory.file("src/main/res/logo.png")
+    val outputIcon = generatedLauncherResources.map { it.file("drawable-nodpi/logo.png") }
+
+    inputs.file(sourceIcon)
+    outputs.file(outputIcon)
+
+    doLast {
+        val outputFile = outputIcon.get().asFile
+        outputFile.parentFile.mkdirs()
+        sourceIcon.asFile.copyTo(outputFile, overwrite = true)
+    }
+}
+
+android.sourceSets.getByName("main").res.srcDir(generatedLauncherResources.get().asFile)
+tasks.named("preBuild").configure {
+    dependsOn(copyLauncherIcon)
+}
+
 dependencies {
 
     implementation(libs.appcompat)
